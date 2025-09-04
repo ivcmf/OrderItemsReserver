@@ -1,65 +1,94 @@
-using System;
-using System.IO;
-using System.Net;
-using System.Text.Json;
-using System.Threading.Tasks;
+using Azure.Core;
+using Azure.Messaging.ServiceBus;
 using Azure.Storage.Blobs;
 using Microsoft.Azure.Functions.Worker;
-using Microsoft.Azure.Functions.Worker.Http;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
+using System.Text;
 
 namespace OrderItemsReserver
 {
     public class OrderItemsReserver
     {
-        private readonly ILogger<OrderItemsReserver> _logger;
         private readonly BlobContainerClient _container;
+        private readonly IHttpClientFactory _httpFactory;
+        private readonly ILogger<OrderItemsReserver> _log;
+        private readonly string? _logicAppUrl;
 
-        public OrderItemsReserver(ILogger<OrderItemsReserver> logger, IConfiguration config)
+
+        public OrderItemsReserver(IConfiguration cfg,
+        ILogger<OrderItemsReserver> log,
+        IHttpClientFactory httpFactory)
         {
-            _logger = logger;
-            var conn = config["AzureWebJobsStorage"];
-            var containerName = config["OrdersContainer"] ?? "orders";
-            _container = new BlobContainerClient(conn, containerName);
-            _container.CreateIfNotExists();
+            _log = log;
+            _httpFactory = httpFactory;
+            _logicAppUrl = cfg["FallbackLogicAppUrl"]; // required for fallback
+
+
+            var blobConn = cfg["BlobConnection"];
+            var containerName = cfg["BlobContainer"] ?? "orders";
+
+
+            // SDK‑level retries for Blob client (3 attempts, exponential)
+            var blobOpts = new BlobClientOptions
+            {
+                Retry = {
+                    Mode = RetryMode.Exponential,
+                    MaxRetries = 3,
+                    Delay = TimeSpan.FromSeconds(1),
+                    MaxDelay = TimeSpan.FromSeconds(10)
+                }
+            };
+
+
+            _container = new BlobContainerClient(blobConn, containerName, blobOpts);
         }
 
-        public record OrderRequest(string OrderId, OrderLine[] Items);
-        public record OrderLine(string ItemId, int Quantity);
 
         [Function("OrderItemsReserver")]
-        public async Task<HttpResponseData> Run(
-            [HttpTrigger(AuthorizationLevel.Function, "post", Route = "reserve")] HttpRequestData req)
+        public async Task Run(
+        [ServiceBusTrigger("orderreserve", Connection = "ServiceBusConnection")] ServiceBusReceivedMessage message,
+        FunctionContext context,
+        CancellationToken ct)
         {
+            string body = message.Body.ToString();
+            string orderId = message.ApplicationProperties.TryGetValue("orderId", out var v)
+            ? v?.ToString() ?? Guid.NewGuid().ToString("N")
+            : Guid.NewGuid().ToString("N");
+
+
+            string blobName = $"{DateTime.UtcNow:yyyyMMddHHmmssfff}-{orderId}-{message.MessageId}.json";
+
             try
             {
-                using var sr = new StreamReader(req.Body);
-                var body = await sr.ReadToEndAsync();
-                var order = JsonSerializer.Deserialize<OrderRequest>(body, new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
-
-                if (order is null || string.IsNullOrWhiteSpace(order.OrderId) || order.Items is null || order.Items.Length == 0)
-                {
-                    var bad = req.CreateResponse(HttpStatusCode.BadRequest);
-                    await bad.WriteStringAsync("Invalid payload");
-                    return bad;
-                }
-
-                var blobName = $"{order.OrderId}-{DateTime.UtcNow:yyyyMMddHHmmssfff}.json";
+                await _container.CreateIfNotExistsAsync(cancellationToken: ct);
                 var blob = _container.GetBlobClient(blobName);
-                await blob.UploadAsync(new BinaryData(body));
 
-                _logger.LogInformation("Order {OrderId} stored to blob {Blob}", order.OrderId, blobName);
-                var ok = req.CreateResponse(HttpStatusCode.Accepted);
-                await ok.WriteStringAsync("Accepted");
-                return ok;
+
+                using var ms = new MemoryStream(Encoding.UTF8.GetBytes(body));
+                await blob.UploadAsync(ms, overwrite: true, cancellationToken: ct);
+
+
+                _log.LogInformation("Order {OrderId} saved to blob {BlobName}.", orderId, blobName);
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "Failed to process order");
-                var fail = req.CreateResponse(HttpStatusCode.InternalServerError);
-                await fail.WriteStringAsync("Error");
-                return fail;
+                _log.LogError(ex, "Blob upload failed for {OrderId}; invoking fallback.", orderId);
+
+
+                if (!string.IsNullOrWhiteSpace(_logicAppUrl))
+                {
+                    var http = _httpFactory.CreateClient();
+                    using var content = new StringContent(body, Encoding.UTF8, "application/json");
+                    var resp = await http.PostAsync(_logicAppUrl, content, ct);
+                    resp.EnsureSuccessStatusCode();
+                    _log.LogWarning("Fallback sent to Logic App for Order {OrderId}.", orderId);
+                }
+                else
+                {
+                    // No fallback configured → surface the failure so SB can dead-letter per queue policy
+                    throw;
+                }
             }
         }
     }
